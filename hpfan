@@ -1,0 +1,36 @@
+#!/bin/zsh
+# hpfan: CLI for SMCHPSensors 1.2.0 fan control (HP ProBook 4 G1i).  Read commands need no root; changes use sudo.
+#   hpfan status            one-shot status (kext sysctl + SMCSuperIO measured RPM)
+#   hpfan watch [sec]       status line every N s (default 2): temp, target, rpm
+#   hpfan auto              EC automatic fan + full speed above the on-threshold (75 C) until <= off (70 C)   [mode 2]
+#   hpfan ec                EC automatic only, controller idle (no EC writes)                                [mode 0]
+#   hpfan monitor           read-only monitor                                                                [mode 1]
+#   hpfan max               full speed until changed                                                         [mode 4]
+#   hpfan test              full speed for 60 s, then back to the previous mode                              [mode 3]
+#   hpfan set <pct|rpm>     manual: 0..100 = % of max RPM, >= 500 = RPM (floor + 75 C override still apply) [mode 5]
+#   hpfan curve [spec]      temperature curve, e.g. "50:30,60:45,68:70,75:100" (no spec = current curve)    [mode 6]
+#   hpfan table             EC fan table 1 (HP Performance curve) while pkg >= 85 C, table 0 when <= 75 C     [mode 7]
+#   hpfan perf              EC fan table 1 always (HP Performance curve, EC still in control)                [mode 8]
+#   hpfan watch shows "table N" and AFAN; 'hpfan ec' puts table 0 back as well.  Modes 7/8 need SSDT-HPFANTBL.
+# Runtime settings are lost at reboot; the boot default is the boot-arg smchpfan=N (see README).
+set -u
+S=debug.hpfan
+need() { sysctl -n $S.status >/dev/null 2>&1 || { echo "SMCHPSensors fan module not loaded (needs boot-arg smchpfan=1|2|4|5|6|7|8)"; exit 1; }; }
+rpm() { ioreg -rc SMCSuperIO -w0 -d1 2>/dev/null | sed -n 's/.*"Sensors" = {"FAN"=\([0-9]*\)}.*/\1/p'; }
+show() { sysctl -n $S.status | tr '|' '\n' | sed 's/^ *//'; echo "SMCSuperIO FAN = $(rpm) rpm"; }
+setmode() { sudo sysctl -w $S.mode=$1 >/dev/null && sleep 2.5 && sysctl -n $S.status | cut -d'|' -f2-4; }
+case "${1:-status}" in
+  status) need; show ;;
+  watch)  need; while :; do printf '%s  %s  | SuperIO %s rpm\n' "$(date +%T)" "$(sysctl -n $S.status | cut -d'|' -f2-5 | tr -s ' ') |$(sysctl -n $S.status | awk -F'|' '{print $NF}' | cut -c1-48)" "$(rpm)"; sleep ${2:-2}; done ;;
+  auto)    need; setmode 2 ;;
+  ec|off)  need; setmode 0 ;;
+  monitor) need; setmode 1 ;;
+  max)     need; setmode 4 ;;
+  test)    need; setmode 3 ;;
+  table)   need; setmode 7 ;;
+  perf)    need; setmode 8 ;;
+  set)     need; [[ ${2:-} == <-> ]] || { echo "usage: hpfan set <0..100 | rpm>=500>"; exit 2; }
+           sudo sysctl -w $S.target=$2 >/dev/null || exit 1; setmode 5 ;;
+  curve)   need; if [[ -n ${2:-} ]]; then sudo sysctl -w $S.curve="$2" >/dev/null || { echo "bad curve (t:pct,... ascending t 30..100, max 8)"; exit 2; }; setmode 6; else sysctl -n $S.curve; fi ;;
+  *) sed -n '2,16p' "$0"; exit 2 ;;
+esac
