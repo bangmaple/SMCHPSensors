@@ -54,7 +54,7 @@ public:
 	bool viaWmi {false}, probeWanted {false}, probed {false};   // 1.1.3: smchpfanwmi=1 / smchpfanprobe=1
 	char probeRes[200] {"not run"};
 	// configuration
-	int bootMode {0}, onC {75}, offC {70}, upN {1}, downN {3}, minOnS {10}, pollMs {2000}, floorC {60}, minPct {30};
+	int rootMode {-1}, bootMode {0}, onC {75}, offC {70}, upN {1}, downN {3}, minOnS {10}, pollMs {2000}, floorC {60}, minPct {30};
 	bool force {false}, smcAc {false};
 	// requests (sysctl / SMC writers; read by the workloop)
 	volatile SInt32 reqMode {0}, reqTarget {60}, smcTgRpm {0}, reqRestore {0};
@@ -604,18 +604,27 @@ protected:
 		const int m = (int)f->reqMode;
 		OSIncrementAtomic(&f->smcWrites);
 		if (m < SMCHPFan::kModeAuto) return SmcSuccess;      // off / monitor: SMC writes are ignored
+		// 1.2.2: a table mode root chose (7/8: EC curve choice, no fan writes) outranks fan apps; their manual
+		// requests selected mode 5 and its first 100 % write failed verification on this EC (12-20 03:16).
+		if (f->rootMode == SMCHPFan::kModeTable || f->rootMode == SMCHPFan::kModeTableOn) return SmcSuccess;
+		// 1.2.1: an app's "automatic" goes back to the mode root chose (debug.hpfan.mode), not the boot mode, so fan
+		// apps that rewrite F0Md/F0Mn every few seconds (iStat Menus) no longer undo mode 7/8. An app's manual request
+		// is only taken when manual control can work (controlOk: known max rpm); otherwise it would select mode 5,
+		// which cannot act, and leave the EC on its default table.
+		const int back = f->rootMode >= SMCHPFan::kModeAuto ? f->rootMode : f->bootMode;
+		const int manual = f->controlOk ? (int)SMCHPFan::kModeManual : m;
 		switch (kind) {
 		case 3: case 1: {   // target (or "minimum") rpm -> manual target; F0Mn only counts when above the default minimum
 			const uint32_t rpm = VirtualSMCAPI::decodeIntFp(SmcKeyTypeFpe2, *reinterpret_cast<const uint16_t *>(src));
-			if (kind == 1 && f->maxRpm && rpm <= f->maxRpm * (uint32_t)f->minPct / 100) { f->reqMode = f->bootMode; break; }
+			if (kind == 1 && f->maxRpm && rpm <= f->maxRpm * (uint32_t)f->minPct / 100) { f->reqMode = back; break; }
 			f->smcTgRpm = (SInt32)rpm; f->reqTarget = (SInt32)(rpm < 500 ? 500 : rpm);
-			if (kind == 1) f->reqMode = SMCHPFan::kModeManual;
+			if (kind == 1) f->reqMode = manual;
 			else if (f->reqMode == SMCHPFan::kModeManual) {}  // already manual: new target only
 			break;
 		}
-		case 4: f->reqMode = src[0] ? SMCHPFan::kModeManual : f->bootMode;
+		case 4: f->reqMode = src[0] ? manual : back;
 		        if (src[0] && f->smcTgRpm) f->reqTarget = f->smcTgRpm; break;
-		case 5: f->reqMode = (src[1] & 1) ? SMCHPFan::kModeManual : f->bootMode;
+		case 5: f->reqMode = (src[1] & 1) ? manual : back;
 		        if ((src[1] & 1) && f->smcTgRpm) f->reqTarget = f->smcTgRpm; break;
 		}
 		return SmcSuccess;   // applied by the 2 s workloop tick (no ACPI from SMC context)
@@ -768,6 +777,7 @@ static int hpfanMode SYSCTL_HANDLER_ARGS {
 	if (!gFan) return ENODEV;
 	if (v < 0 || v >= SMCHPFan::kModeCount) return EINVAL;
 	if (v == SMCHPFan::kModeOff) gFan->reqRestore = 1;
+	gFan->rootMode = v;
 	gFan->reqMode = v;
 	gFan->schedule(50);
 	return 0;
