@@ -8,7 +8,7 @@
 //  -smchpprobe (one boot, diagnostic): also registers candidate Apple sensor keys that do not exist here, each
 //  returning 0, and counts reads, to find out which keys a monitoring app (iStat Menus' model recipe) asks for.
 //  Status (no root, no MSR access in the handler): sysctl debug.smchps_status.  Off: -smchpoff.
-//  1.1.0-1.1.3: optional HP fan control (SMCHPFan.inc), only with boot-arg smchpfan=1|2|4|5|6: status sysctl debug.hpfan.status,
+//  1.1.0-1.2.0: optional HP fan control (SMCHPFan.inc), only with boot-arg smchpfan=1|2|4|5|6|7|8 (7/8 = EC fan table, 1.2.0): status sysctl debug.hpfan.status,
 //  root controls debug.hpfan.{mode,target,curve}, SMC F0Mn/F0Mx/F0Tg/F0Md/FS!.  Without smchpfan: behaves like 1.0.1
 //  (plus an inert debug.hpfan node).
 //  1.0.2 (cherry-picked into 1.1.1 from kext-audit 7a8dd170): the 1 s sampling timer runs only while one of our keys was

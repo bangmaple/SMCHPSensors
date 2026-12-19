@@ -18,7 +18,14 @@
 //    always applies.  CPU thermal protection (TCC/PROCHOT at TjMax, EC critical shutdown) is independent of the fan.
 //  SMC: F0Mn F0Mx F0Tg F0Md FS! (writable; fan apps' manual mode -> mode 5) - FNum/F0Ac stay with SMCSuperIO unless
 //    boot-arg smchpfanac=1.  SMC writes are only acted on in modes >= 2 (not in off/monitor).
-//  Safety: nothing at all unless boot-arg smchpfan=1|2|4|5|6.  -smchpfanoff = kill switch.  Control only when: WMIV
+//  1.2.0: modes 7 "table" / 8 "table-on" select the HP EC fan table instead of a target: EC0.AFAN (EC RAM 0x2D) = 1
+//    while pkg >= tblOn C (default 85, boot-arg smchpfantblon) for 2 samples (mode 7) or always (mode 8), else 0.
+//    AFAN is what Windows writes through Intel DTT (IETM.IMOK -> PNVN: AFAN = FANS); HP's DTT data vault uses only
+//    FANS 0 (all normal policies) and 1 ("H28_UMA_AC_Performance", "H28_UMA_Safety mode").  The EC keeps its own
+//    closed-loop curve and protections; only the curve choice changes.  Needs SSDT-HPFANTBL (\_SB.WMIV.XFTB: writes
+//    only 0/1, Darwin-gated, EC0.ECMX).  Every write is read back; AFAN = 0 is restored on leaving 7/8, mode 0, sleep,
+//    shutdown, stop and on any fault.  A boot AFAN other than 0/1 disables the table modes (unknown BIOS value).
+//  Safety: nothing at all unless boot-arg smchpfan=1|2|4|5|6|7|8.  -smchpfanoff = kill switch.  Control only when: WMIV
 //  found, CTCT(100) gives a sane count (0x10..0x60 = 2560..15360 rpm), FTGC read 0xFF at module start, and every
 //  write is verified by read-back; the first failure disables control for the boot and restores 0xFF.  EC auto is
 //  restored on mode 0/1, on sleep, shutdown/restart and in stop().  After a panic nothing can restore: the fan stays
@@ -32,7 +39,7 @@
 class SMCHPFan : public OSObject {
 	OSDeclareDefaultStructors(SMCHPFan)
 public:
-	enum { kModeOff = 0, kModeMonitor = 1, kModeAuto = 2, kModeTest = 3, kModeMax = 4, kModeManual = 5, kModeCurve = 6, kModeCount };
+	enum { kModeOff = 0, kModeMonitor = 1, kModeAuto = 2, kModeTest = 3, kModeMax = 4, kModeManual = 5, kModeCurve = 6, kModeTable = 7, kModeTableOn = 8, kModeCount };
 	static constexpr int kCurveMax = 8;
 	IOWorkLoop *wl {nullptr};
 	IOTimerEventSource *timer {nullptr};
@@ -63,6 +70,12 @@ public:
 	uint64_t lastHotAt {0}, testUntil {0};
 	char fault[96] {"none"};
 	char lastEvent[96] {"start"};
+	// 1.2.0 EC fan table (AFAN) state
+	bool tblOk {false}, tblHot {false}, tblWrote {false};
+	int tblOn {85}, tblOff {75}, tblMinS {30}, tblUp {0}, tblDown {0}, tblMis {0};
+	uint64_t tblHotAt {0};
+	uint32_t bootAfan {0x100}, afan {0x100}, curTbl {0}, tblWrites {0};
+	char tblWhy[64] {"not checked"};
 
 	static SMCHPFan *create(IOService *owner);
 	void addSmcKeys(VirtualSMCAPI::KeyStorage &data);
@@ -72,6 +85,8 @@ public:
 	bool gtms(uint8_t sel, uint8_t *b2, uint8_t *b0 = nullptr);
 	bool ctct(uint32_t p, uint32_t *count);
 	bool stmmRaw(uint8_t countOrFF);
+	bool xftb(uint32_t arg, uint32_t *afanOut);
+	bool setTable(uint32_t v, const char *why);
 	bool wmpv(uint32_t cmd, uint32_t type, const uint8_t *in, uint32_t inLen, uint8_t *out, uint32_t outLen, uint32_t *rc);
 	void probeWmi();
 	uint32_t countFor(int p) const;
@@ -270,6 +285,51 @@ bool SMCHPFan::stmmRaw(uint8_t v) {
 	return ok;
 }
 
+// SSDT-HPFANTBL \_SB.WMIV.XFTB(arg): arg 0/1 writes EC0.AFAN, anything else only reads; returns AFAN (0x100 = no access)
+bool SMCHPFan::xftb(uint32_t arg, uint32_t *out) {
+	if (!wmiv) return false;
+	OSNumber *n = OSNumber::withNumber((unsigned long long)arg, 32);
+	if (!n) return false;
+	OSObject *a[1] = {n}, *res = nullptr;
+	const IOReturn r = wmiv->evaluateObject("XFTB", &res, a, 1);
+	n->release();
+	bool ok = false;
+	if (r == kIOReturnSuccess) if (auto *v = OSDynamicCast(OSNumber, res)) { *out = v->unsigned32BitValue(); ok = *out <= 0xFF; }
+	OSSafeReleaseNULL(res);
+	if (arg <= 1) { tblWrites++; tblWrote = true; }
+	if (!ok) acpiErr++;
+	return ok;
+}
+
+// AFAN = v (0 or 1), verified by the read-back XFTB returns.  Writing 1 needs tblOk; writing 0 (the HP default table)
+// is always allowed, so a fault or a leftover can be handed back.  A failed 1 turns the table modes off for the boot.
+bool SMCHPFan::setTable(uint32_t v, const char *why) {
+	if (v && !tblOk) return false;
+	uint32_t rb = 0x100;
+	const bool ok = xftb(v, &rb) && rb == v;
+	IOSimpleLockLock(lock);
+	if (rb <= 0xFF) afan = rb;
+	if (ok) { if (curTbl != v) { transitions++; tblMis = 0; } curTbl = v; }   // a re-assert keeps the mismatch count
+	snprintf(lastEvent, sizeof lastEvent, "fan table %u %s (%s) at %d C, read back 0x%02x", v, ok ? "set" : "FAILED", why, tempC, rb);
+	IOSimpleLockUnlock(lock);
+	IOLog("SMCHPSensors fan: %s\n", lastEvent);
+	if (!ok && v) {
+		tblOk = false;
+		char f[96]; snprintf(f, sizeof f, "fan table 1 not accepted (read back 0x%x): table modes off", rb); setFault(f);
+		setTable(0, "fault");
+	}
+	publish();
+	return ok;
+}
+
+// on/off hysteresis on the package temperature: on after upN samples >= on, off after downN samples <= off and minS s on
+static void fanHyst(bool &h, int &up, int &down, uint64_t &since, int t, int on, int off, int upN, int downN, int minS, uint64_t now) {
+	if (!h) { up = t >= on ? up + 1 : 0; if (up >= upN) { h = true; up = 0; since = now; } return; }
+	uint64_t ns = 0; absolutetime_to_nanoseconds(now - since, &ns);
+	down = t <= off ? down + 1 : 0;
+	if (down >= downN && ns >= (uint64_t)minS * 1000000000ULL) { h = false; down = 0; }
+}
+
 // same arithmetic as \_TZ.CTCT, on maxRpm (boot-arg, CTCT(100) or GFSD estimate); 0x10..0xF4
 uint32_t SMCHPFan::countFor(int p) const {
 	const uint32_t rpm = (uint32_t)p * maxRpm / 100;
@@ -347,7 +407,7 @@ void SMCHPFan::publish() {
 	IOSimpleLockUnlock(lock);
 	num("Mode", (uint64_t)m); num("TargetPct", (uint64_t)cp); str("State", cp == 0 ? "EC auto" : cp == 100 ? "max" : "manual");
 	num("OnC", (uint64_t)onC); num("OffC", (uint64_t)offC); num("Transitions", tr); num("MaxCount", mc); num("MaxRPM", mr);
-	num("BootFTGC", bf); str("ControlOK", cok ? "yes" : "no"); str("Fault", f); str("LastEvent", ev);
+	num("BootFTGC", bf); num("FanTable", curTbl); num("AFAN", afan); str("ControlOK", cok ? "yes" : "no"); str("Fault", f); str("LastEvent", ev);
 	owner->setProperty("FanControl", d);
 	d->release();
 }
@@ -384,6 +444,7 @@ void SMCHPFan::tick() {
 	if (reqRestore) {   // explicit "mode 0" from root: write FTGC = 0xFF even if this boot never wrote (crash leftover)
 		reqRestore = 0; everWrote = true;
 		applyAuto("user request");
+		if (bootAfan <= 0xFF) setTable(0, "user request");   // also clears a table-1 leftover from a crashed boot
 	}
 	int t = -1;
 	const bool tok = readTemp(&t);
@@ -406,13 +467,25 @@ void SMCHPFan::tick() {
 
 	// over-temperature state (hysteresis), used by modes 2, 5, 6
 	if (tok) {
-		if (!hot) { upCnt = t >= onC ? upCnt + 1 : 0; if (upCnt >= upN) { hot = true; upCnt = 0; lastHotAt = now; } }
-		else {
-			uint64_t hotNs = 0; absolutetime_to_nanoseconds(now - lastHotAt, &hotNs);
-			downCnt = t <= offC ? downCnt + 1 : 0;
-			if (downCnt >= downN && hotNs >= (uint64_t)minOnS * 1000000000ULL) { hot = false; downCnt = 0; }
-		}
-	} else if (mode >= kModeManual) hot = true;       // no temperature in 5/6: be safe
+		fanHyst(hot, upCnt, downCnt, lastHotAt, t, onC, offC, upN, downN, minOnS, now);
+		fanHyst(tblHot, tblUp, tblDown, tblHotAt, t, tblOn, tblOff, 2, 3, tblMinS, now);
+	} else if (mode == kModeManual || mode == kModeCurve) hot = true;       // no temperature in 5/6: be safe
+	else if (mode == kModeTable) tblHot = true;                             // no temperature in 7: performance table
+
+	// 1.2.0 EC fan table: 1 while hot (7) or always (8); 0 otherwise.  The EC may not change AFAN behind us: re-assert
+	// twice, then fault and hand back table 0.
+	const uint32_t wantTbl = tblOk && (mode == kModeTableOn || (mode == kModeTable && tblHot)) ? 1 : 0;
+	// monitor (1) never writes: the block runs only in 7/8 or after this boot wrote AFAN (then it hands table 0 back)
+	if (mode >= kModeTable || tblWrote) {
+		uint32_t rb = 0x100;
+		const bool rok = (mode >= kModeTable || curTbl) && xftb(0xFF, &rb);
+		if (rok) { IOSimpleLockLock(lock); afan = rb; IOSimpleLockUnlock(lock); }
+		if (wantTbl != curTbl) setTable(wantTbl, mode == kModeTableOn ? "table-on" : wantTbl ? "hot" : "cool/mode");
+		else if (tblOk && rok && rb != curTbl) {   // EC changed it, or a table-1 leftover from a crashed boot (curTbl 0)
+			if (++tblMis >= 3) { tblOk = false; setFault("EC keeps changing AFAN: table modes off"); setTable(0, "fault"); }
+			else setTable(curTbl, "re-assert");
+		} else if (rok && rb == curTbl) tblMis = 0;
+	}
 
 	int wantPct = 0;
 	switch (mode) {
@@ -454,13 +527,14 @@ void SMCHPFan::tick() {
 	} else if (curPct && gotT) mismatch = 0;
 
 	// poll only while mode >= 1 (or a restore is pending); mode 0 idles until a sysctl write kicks the timer
-	if (mode != kModeOff || curPct || (restoreFail && restoreFail < 30) || reqRestore) schedule(pollMs);
+	if (mode != kModeOff || curPct || curTbl || (restoreFail && restoreFail < 30) || reqRestore) schedule(pollMs);
 }
 
 void SMCHPFan::quiesce(const char *why) {
 	suspended = true;
 	if (timer) timer->cancelTimeout();
 	if (curPct || restoreFail) applyAuto(why);
+	if (curTbl) setTable(0, why);
 }
 
 void SMCHPFan::shutdown(const char *why) {
@@ -486,7 +560,7 @@ IOReturn SMCHPFan::sleepHandler(void *target, void *, UInt32 msg, IOService *, v
 	case kIOMessageSystemHasPoweredOn:
 		if (f && f->wl) f->wl->runAction([](OSObject *o, void *, void *, void *, void *) -> IOReturn {
 			auto *s = static_cast<SMCHPFan *>(o);
-			if (s->suspended) { s->suspended = false; s->upCnt = s->downCnt = s->lowerCnt = 0; s->hot = false; s->schedule(10000); }
+			if (s->suspended) { s->suspended = false; s->upCnt = s->downCnt = s->lowerCnt = 0; s->hot = false; s->tblUp = s->tblDown = 0; s->tblHot = false; s->schedule(10000); }
 			return kIOReturnSuccess;
 		}, f);
 		return kIOReturnSuccess;
@@ -566,7 +640,7 @@ void SMCHPFan::addSmcKeys(VirtualSMCAPI::KeyStorage &data) {
 
 SMCHPFan *SMCHPFan::create(IOService *own) {
 	int dummy = 0;
-	const int bm = fanArg("smchpfan", 0, 0, 6);
+	const int bm = fanArg("smchpfan", 0, 0, 8);
 	if (bm == 0 || bm == kModeTest) return nullptr;
 	if (PE_parse_boot_argn("-smchpfanoff", &dummy, sizeof dummy)) { IOLog("SMCHPSensors fan: off (-smchpfanoff)\n"); return nullptr; }
 	auto *f = new SMCHPFan;
@@ -587,6 +661,10 @@ SMCHPFan *SMCHPFan::create(IOService *own) {
 	f->smcAc = fanArg("smchpfanac", 0, 0, 1) == 1;
 	f->viaWmi = fanArg("smchpfanwmi", 0, 0, 1) == 1;
 	f->probeWanted = f->viaWmi || fanArg("smchpfanprobe", 0, 0, 1) == 1;
+	f->tblOn = fanArg("smchpfantblon", 85, 60, 100);
+	f->tblOff = fanArg("smchpfantbloff", 75, 40, 98);
+	if (f->tblOff > f->tblOn - 2) f->tblOff = f->tblOn - 5;
+	f->tblMinS = fanArg("smchpfantblmin", 30, 0, 600);
 	f->curveN = fanParseCurve("50:30,60:45,68:70,75:100", f->curveT, f->curveP);
 	f->lock = IOSimpleLockAlloc();
 	uint64_t tt = 0;
@@ -596,6 +674,15 @@ SMCHPFan *SMCHPFan::create(IOService *own) {
 	uint8_t b = 0;
 	if (f->gtms(0x08, &b)) f->bootFtgc = f->ftgc = b;
 	uint8_t fr = 0; if (f->gtms(0x07, &fr)) f->frdc = fr;
+	// 1.2.0 fan table: read-only XFTB(0xFF); table modes only with the SSDT present and a known boot value (0 or 1)
+	uint32_t af = 0x100;
+	if (!f->xftb(0xFF, &af)) strlcpy(f->tblWhy, "XFTB missing or EC not ready (SSDT-HPFANTBL loaded?)", sizeof f->tblWhy);
+	else {
+		f->bootAfan = f->afan = af;
+		// curTbl stays 0: a boot value of 1 (leftover) is put back to 0 by the first tick in 7/8 (re-assert path)
+		if (af <= 1 || f->force) { f->tblOk = true; strlcpy(f->tblWhy, "ok", sizeof f->tblWhy); }
+		else snprintf(f->tblWhy, sizeof f->tblWhy, "boot AFAN 0x%02x is not 0/1 (unknown BIOS value)", af);
+	}
 	// max rpm (100 %): boot-arg, else \_TZ.CTCT(100), else AMFR estimated from GFSD (= rpm*100/AMFR) and FRDC
 	uint32_t c100 = 0, est = 0;
 	const uint32_t argRpm = (uint32_t)fanArg("smchpfanmaxrpm", 0, 2000, 12000);
@@ -621,10 +708,11 @@ SMCHPFan *SMCHPFan::create(IOService *own) {
 	f->mode = f->bootMode;
 	f->reqMode = f->mode;
 	IOLog("SMCHPSensors fan: mode %d on %d C off %d C up %d down %d min %d s floor %d C/%d%% | WMIV %s CPUZ %s TjMax %u | "
-	      "max %u rpm (src %d, CTCT rc 0x%x/0x%x, GFSD %u%%) count 0x%x, boot FTGC 0x%x FRDC 0x%x | control %s%s%s\n", f->mode, f->onC, f->offC, f->upN, f->downN,
+	      "max %u rpm (src %d, CTCT rc 0x%x/0x%x, GFSD %u%%) count 0x%x, boot FTGC 0x%x FRDC 0x%x | control %s%s%s | table on %d off %d C, boot AFAN 0x%x: %s\n", f->mode, f->onC, f->offC, f->upN, f->downN,
 	      f->minOnS, f->floorC, f->minPct, f->wmiv ? "yes" : "no", f->cpuz ? "yes" : "no", f->tjMax, f->maxRpm, f->maxSrc,
 	      f->ctctRc[0], f->ctctRc[1], f->gfsdBoot, f->maxCount,
-	      f->bootFtgc, f->frdc, f->controlOk ? "ready" : "DISABLED: ", f->controlOk ? "" : why, f->force ? " (forced)" : "");
+	      f->bootFtgc, f->frdc, f->controlOk ? "ready" : "DISABLED: ", f->controlOk ? "" : why, f->force ? " (forced)" : "",
+	      f->tblOn, f->tblOff, f->bootAfan, f->tblWhy);
 	if (!f->lock || !f->wmiv) { f->release(); return nullptr; }
 	f->wl = IOWorkLoop::workLoop();
 	f->timer = IOTimerEventSource::timerEventSource(f, [](OSObject *o, IOTimerEventSource *) {
@@ -644,7 +732,7 @@ SYSCTL_NODE(_debug, OID_AUTO, hpfan, CTLFLAG_RW | CTLFLAG_LOCKED, 0, "SMCHPSenso
 static int hpfanStatus SYSCTL_HANDLER_ARGS {
 	char b[1200];
 	auto f = gFan;
-	if (!f) { int n = snprintf(b, sizeof b, "fan module off (boot-arg smchpfan=1|2|4|5|6 enables it; -smchpfanoff kills it)"); return SYSCTL_OUT(req, b, (size_t)n + 1); }
+	if (!f) { int n = snprintf(b, sizeof b, "fan module off (boot-arg smchpfan=1|2|4|5|6|7|8 enables it; -smchpfanoff kills it)"); return SYSCTL_OUT(req, b, (size_t)n + 1); }
 	IOSimpleLockLock(f->lock);
 	const int m = f->mode, t = f->tempC, tm = f->tempMax, cp = f->curPct, rt = (int)f->reqTarget; const bool cok = f->controlOk, su = f->suspended, hot = f->hot;
 	const uint32_t fc = f->ftgc, fr = f->frdc, pc = f->pct, mc = f->maxCount, mr = f->maxRpm, bf = f->bootFtgc, tr = f->transitions,
@@ -654,16 +742,21 @@ static int hpfanStatus SYSCTL_HANDLER_ARGS {
 	char ft[96], ev[96], pr[200]; strlcpy(ft, f->fault, sizeof ft); strlcpy(ev, f->lastEvent, sizeof ev); strlcpy(pr, f->probeRes, sizeof pr);
 	IOSimpleLockUnlock(f->lock);
 	static const char *srcs[] = {"none", "boot-arg", "CTCT(100)", "GFSD estimate"};
-	static const char *names[] = {"off", "monitor", "auto", "test-max-60s", "max", "manual", "curve"};
+	static const char *names[] = {"off", "monitor", "auto", "test-max-60s", "max", "manual", "curve", "table", "table-on"};
+	IOSimpleLockLock(f->lock);
+	const uint32_t af = f->afan, ba = f->bootAfan, ct = f->curTbl, tw = f->tblWrites; const bool th = f->tblHot, tok = f->tblOk;
+	char tw2[64]; strlcpy(tw2, f->tblWhy, sizeof tw2);
+	IOSimpleLockUnlock(f->lock);
 	const int n = snprintf(b, sizeof b, "SMCHPSensors fan %s | mode %d %s%s | target %s%d%% | pkg %d C (max %d)%s on %d off %d floor %d C/%d%% | "
 	      "FTGC 0x%02x (%s%u rpm) FRDC 0x%02x = %u rpm, GFSD %u%% | max 0x%02x = %u rpm (%s; CTCT rc 0x%x/0x%x), boot FTGC 0x%02x | "
 	      "1B1 0x%llx TjMax %u | manual req %d%s | control %s | "
 	      "transitions %u writes %u reasserts %u restoreFail %d smcWrites %u | ticks %u acpiErr %u tempErr %u | fault: %s | last: %s | "
-	      "write path %s | probe: %s",
+	      "write path %s | probe: %s | table %u (AFAN 0x%02x, boot 0x%02x)%s on %d off %d C, writes %u, %s",
 	      xStringify(MODULE_VERSION), m, (m >= 0 && m < SMCHPFan::kModeCount) ? names[m] : "?", su ? " SUSPENDED" : "",
 	      cp ? "" : "EC auto ", cp, t, tm, hot ? " HOT" : "", f->onC, f->offC, f->floorC, f->minPct, fc, fc == 0xFF ? "hand-back value, " : "target ",
 	      fanCountToRpm(fc), fr, fanCountToRpm(fr), pc, mc, mr, srcs[f->maxSrc & 3], f->ctctRc[0], f->ctctRc[1], bf, r1b1, f->tjMax, rt, rt >= 500 ? " rpm" : " %", cok ? "ok" : "off",
-	      tr, wr, ra, rf, sw, tk, ae, te, ft, ev, f->viaWmi ? "WMPV (SMI)" : "direct STMM", pr);
+	      tr, wr, ra, rf, sw, tk, ae, te, ft, ev, f->viaWmi ? "WMPV (SMI)" : "direct STMM", pr,
+	      ct, af & 0x1FF, ba & 0x1FF, th ? " HOT" : "", f->tblOn, f->tblOff, tw, tok ? "table ok" : tw2);
 	return SYSCTL_OUT(req, b, (size_t)n + 1);
 }
 SYSCTL_PROC(_debug_hpfan, OID_AUTO, status, CTLTYPE_STRING | CTLFLAG_RD | CTLFLAG_LOCKED, 0, 0, hpfanStatus, "A", "fan status");
@@ -680,7 +773,7 @@ static int hpfanMode SYSCTL_HANDLER_ARGS {
 	return 0;
 }
 SYSCTL_PROC(_debug_hpfan, OID_AUTO, mode, CTLTYPE_INT | CTLFLAG_RW | CTLFLAG_LOCKED, 0, 0, hpfanMode, "I",
-            "0 off, 1 monitor, 2 auto(max >= on C), 3 test max 60 s, 4 max, 5 manual, 6 curve");
+            "0 off, 1 monitor, 2 auto(max >= on C), 3 test max 60 s, 4 max, 5 manual, 6 curve, 7 EC table 1 when hot, 8 EC table 1");
 
 static int hpfanTarget SYSCTL_HANDLER_ARGS {
 	int v = gFan ? (int)gFan->reqTarget : -1;
